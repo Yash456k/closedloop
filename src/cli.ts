@@ -1,6 +1,8 @@
 #!/usr/bin/env node
+import { realpathSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { loadConfig } from "./config.js";
 import { collectEvidence } from "./evidence.js";
 import { loop, type Outcome } from "./loop.js";
@@ -67,6 +69,17 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
   }
 }
 
-if (process.argv[1] && import.meta.url === new URL(process.argv[1], "file:").href) {
-  main().then((code) => { process.exitCode = code; }).catch(() => { process.exitCode = 1; });
+function isEntrypoint(): boolean {
+  if (!process.argv[1]) return false;
+  try {
+    return fileURLToPath(import.meta.url) === realpathSync(process.argv[1]);
+  } catch {
+    return false;
+  }
+}
+
+if (isEntrypoint()) {
+  void main()
+    .then((code) => { process.exitCode = code; })
+    .catch(() => { process.exitCode = 1; });
 }

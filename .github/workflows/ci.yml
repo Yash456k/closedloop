@@ -16,3 +16,8 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm test
+      - run: npm run build
+      - name: Verify installed CLI entrypoint
+        run: |
+          npm install -g --prefix "$RUNNER_TEMP/closedloop-prefix" .
+          "$RUNNER_TEMP/closedloop-prefix/bin/closedloop" --help
