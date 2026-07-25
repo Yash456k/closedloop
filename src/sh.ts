@@ -1,8 +1,23 @@
 import { spawn } from "node:child_process";
 import type { RunResult } from "./runner.js";
 
-/** Provides non-throwing shell execution for command-backed runners. */
-export function sh(command: string, cwd: string, timeoutMs: number): Promise<RunResult> {
+const children = new Set<ReturnType<typeof spawn>>();
+
+/** Stops all commands started by this process, including their descendants. */
+export function terminateChildren(): void {
+  for (const child of children) {
+    if (!child.pid) continue;
+    try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+  }
+}
+
+/** Runs one executable directly. No shell parsing or expansion is performed. */
+export function sh(
+  executable: string,
+  args: readonly string[],
+  cwd: string,
+  timeoutMs: number,
+): Promise<RunResult> {
   return new Promise((resolve) => {
     const started = Date.now();
     let stdout = "";
@@ -11,19 +26,18 @@ export function sh(command: string, cwd: string, timeoutMs: number): Promise<Run
     let settled = false;
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(command, {
+      child = spawn(executable, args, {
         cwd,
-        shell: true,
-        detached: process.platform !== "win32",
+        shell: false,
+        detached: true,
         env: process.env,
         stdio: ["ignore", "pipe", "pipe"],
       });
+      children.add(child);
     } catch (error) {
       resolve({
-        exitCode: null,
-        stdout,
+        exitCode: null, stdout, timedOut: false,
         stderr: error instanceof Error ? error.message : String(error),
-        timedOut: false,
         durationMs: Date.now() - started,
       });
       return;
@@ -32,20 +46,15 @@ export function sh(command: string, cwd: string, timeoutMs: number): Promise<Run
     child.stderr?.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
     const timer = setTimeout(() => {
       timedOut = true;
-      if (child.pid && process.platform !== "win32") {
-        try {
-          process.kill(-child.pid, "SIGKILL");
-        } catch {
-          child.kill("SIGKILL");
-        }
-      } else {
-        child.kill("SIGKILL");
+      if (child.pid) {
+        try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
       }
     }, timeoutMs);
     const finish = (exitCode: number | null, error?: Error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      children.delete(child);
       if (error) stderr += `${stderr ? "\n" : ""}${error.message}`;
       resolve({ exitCode, stdout, stderr, timedOut, durationMs: Date.now() - started });
     };

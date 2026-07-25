@@ -12,8 +12,10 @@ export {
 /** Public runner contracts and command runner. */
 export {
   commandRunner,
-  isSafePromptTemplate,
-  shellQuote,
+  checkRunner,
+  isSafePromptCommand,
+  parseCheck,
+  type Command,
   type Runner,
   type RunResult,
 } from "./runner.js";

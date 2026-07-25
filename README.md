@@ -1,26 +1,27 @@
 # closedloop
 
-`closedloop` is a small TypeScript CLI that lets a worker attempt a code task and asks an independent reviewer to inspect the actual changes on disk. Only a parseable reviewer verdict can accept the work; worker output and exit status are retained for debugging but never decide success. Failed review feedback is added to the next worker prompt until review passes or the configured attempt limit is exhausted.
+`closedloop` runs a coding worker, deterministic checks, and an independent
+reviewer until the reviewer explicitly passes the on-disk changes or the
+attempt limit is reached. Empty changes, invalid verdicts, timeouts, and
+crashes fail closed. The worker's report and exit code are diagnostic only.
 
-## Install
+Linux and macOS. Windows users: use WSL. Node.js 20 or newer is required.
 
-Node.js 20 or newer is required.
-
-```sh
-npm install
-npm run build
-npm link
-```
-
-Run it from a clean Git working tree:
+## Install and run
 
 ```sh
-closedloop ./closedloop.json
+npm install --save-dev closedloop
+npx closedloop ./closedloop.json
 ```
+
+By default, ClosedLoop creates an isolated Git worktree and branch. A passing
+worktree is left in place with uncommitted changes. Commit those changes there,
+then run the exact `git merge closedloop/<run-id>` command printed by
+ClosedLoop from your normal checkout.
 
 ## Configuration
 
-Create a complete `closedloop.json`:
+Create `closedloop.json`:
 
 ```json
 {
@@ -28,38 +29,90 @@ Create a complete `closedloop.json`:
   "repo": ".",
   "maxAttempts": 3,
   "timeoutSeconds": 300,
-  "worker": "codex exec --sandbox workspace-write {{prompt}}",
-  "reviewer": "codex exec {{prompt}}"
+  "isolate": true,
+  "checks": ["npm test", "npm run check"],
+  "worker": {
+    "command": "codex",
+    "args": ["exec", "--sandbox", "workspace-write", "{{prompt}}"]
+  },
+  "reviewer": {
+    "command": "codex",
+    "args": ["exec", "--sandbox", "read-only", "{{prompt}}"]
+  }
 }
 ```
 
-`repo`, `maxAttempts`, and `timeoutSeconds` default to `.`, `3`, and `300`. The `{{prompt}}` placeholder is replaced with a safely shell-quoted prompt, so it must appear as an unquoted standalone token exactly as shown above. The configured repository must be a clean Git working tree before a run starts.
+`repo`, `maxAttempts`, `timeoutSeconds`, and `isolate` default to `.`, `3`,
+`300`, and `true`. `checks` is optional.
 
-Each attempt runs the worker, captures all tracked and untracked changes, and gives that diff to the reviewer. Logs are written to `.closedloop/run-<timestamp>.json`. A passed run exits 0; exhausted, aborted, invalid, and unsafe runs exit 1.
+Commands execute directly, without a shell. In worker and reviewer `args`,
+`"{{prompt}}"` must be a complete array element. Check strings are split by a
+small argv parser; interpolation, expansion, globbing, pipes, redirects, and
+shell operators are not supported. Invalid commands fail closed.
+
+Each attempt runs the worker, captures tracked and untracked changes, rejects
+an empty diff, runs checks in order, and only then invokes the reviewer.
+Passing checks are necessary but do not decide success. Use `--keep` to
+preserve a failed or exhausted isolated worktree.
+
+Use `--json` for agent callers. It writes exactly one JSON result containing
+the outcome, attempt count, branch, and timings to stdout; progress remains on
+stderr. Full run logs are stored under the repository's common Git metadata,
+so they survive failed-worktree cleanup without modifying the user's checkout.
+
+With `"isolate": false`, ClosedLoop works directly in the configured checkout
+and refuses to start if it is dirty. To discard all resulting changes:
+
+```sh
+git reset --hard && git clean -fd
+```
 
 ## Verdict protocol
 
-The reviewer must end its stdout with one of:
+The reviewer must emit a line containing exactly:
 
 ```text
 VERDICT: PASS
 ```
 
+or:
+
 ```text
 VERDICT: FAIL
 ```
 
-When multiple valid verdict lines appear, the last one wins. Missing or malformed verdicts, reviewer crashes or timeouts, and empty diffs all fail closed. On failure, reviewer stdout with verdict lines removed becomes feedback for the next worker attempt.
+The last valid verdict line wins. A reviewer nonzero exit, timeout, malformed
+output, or uncertainty fails the attempt. Reviewer failure output becomes
+feedback for the next worker attempt.
 
-## What this does not do yet
+## Credentials and logs
 
-- Git worktrees or workspace isolation beyond the clean-tree check
-- Resume after a crash or persist state between runs
-- Cost or token tracking
-- Parallel or concurrent runs
-- A plugin system, adapter registry, event bus, or dependency injection
-- A web server, HTTP API, or TUI
-- Streaming reviewer output
-- Retry-on-transient-error logic
-- Structured output schemas beyond the `VERDICT:` line
-- Built-in support for tools other than the commands placed in the config
+ClosedLoop never asks for or stores credentials, but child processes inherit
+the full environment and full stdout/stderr/diffs are written to the run log.
+Configure worker and reviewer tools accordingly.
+
+## Non-goals
+
+ClosedLoop does not commit, push, open PRs, deploy, or manage cost. It verifies
+and stops.
+
+## MIGRATING from 0.0.1 to 0.0.2
+
+The `worker` and `reviewer` string templates are replaced by direct-execution
+objects. Change:
+
+```json
+"worker": "codex exec --sandbox workspace-write {{prompt}}"
+```
+
+to:
+
+```json
+"worker": {
+  "command": "codex",
+  "args": ["exec", "--sandbox", "workspace-write", "{{prompt}}"]
+}
+```
+
+Make the equivalent change for `reviewer`. Isolation now defaults to enabled;
+set `"isolate": false` only when direct edits to a clean checkout are desired.
