@@ -4,7 +4,7 @@
   "description": "A fail-closed worker and reviewer loop for code changes.",
   "type": "module",
   "bin": {
-    "closedloop": "./dist/cli.js"
+    "closedloop": "dist/cli.js"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
