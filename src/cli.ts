@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
-import { mkdir, mkdtemp, rmdir, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rmdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -46,10 +46,11 @@ async function commonGitDir(repo: string): Promise<string> {
 
 async function writeLog(gitDir: string, outcome: Outcome): Promise<string> {
   const directory = join(gitDir, "closedloop", "logs");
-  await mkdir(directory, { recursive: true });
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  await chmod(directory, 0o700);
   const timestamp = new Date().toISOString().replaceAll(":", "-");
   const path = join(directory, `run-${timestamp}-${randomUUID().slice(0, 8)}.json`);
-  await writeFile(path, `${JSON.stringify(outcome, null, 2)}\n`, "utf8");
+  await writeFile(path, `${JSON.stringify(outcome, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
   return path;
 }
 
@@ -86,11 +87,11 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
   let branch: string | null = null;
   let base: string | null = null;
   let sourceRepo: string | null = null;
-  let passing = false;
+  let lastOutcome: Outcome | null = null;
   let interrupted = false;
 
-  const cleanup = async (): Promise<string | null> => {
-    if (!worktree || passing || keep || !sourceRepo) return null;
+  const cleanup = async (force = false): Promise<string | null> => {
+    if (!worktree || (keep && !force) || !sourceRepo) return null;
     const path = worktree;
     const removed = await git(sourceRepo, ["worktree", "remove", "--force", path]);
     if (removed.exitCode !== 0) {
@@ -169,7 +170,7 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
         return evidence;
       },
     });
-    passing = outcome.kind === "passed";
+    lastOutcome = outcome;
     let finalOutcome = outcome;
     if (outcome.kind !== "passed" && !keep) {
       const cleanupError = await cleanup();
@@ -202,14 +203,14 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
     }
     return outcomeExitCode(finalOutcome);
   } catch (error) {
-    const cleanupError = await cleanup();
+    const cleanupError = await cleanup(true);
     const original = error instanceof Error ? error.message : String(error);
     const message = [original, cleanupError].filter(Boolean).join("; ");
     if (json) {
-      const report: JsonReport = {
-        outcome: "aborted", attempts: 0, branch,
-        timings: { totalMs: Date.now() - started, attemptsMs: [] },
+      const aborted: Outcome = {
+        kind: "aborted", reason: message, attempts: lastOutcome?.attempts ?? [],
       };
+      const report = jsonReport(aborted, branch, started);
       process.stdout.write(`${JSON.stringify(report)}\n`);
     }
     process.stderr.write(`${message}\n`);

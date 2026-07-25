@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
-import { access, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { main } from "../src/cli.js";
 import { sh } from "../src/sh.js";
@@ -132,6 +132,24 @@ describe("CLI isolation", () => {
     expect(output.stderr()).toContain("log:");
     expect(output.stderr()).toContain(`git merge ${parsed.branch as string}`);
     expect(output.stderr()).toContain("Passing changes kept in");
+    const logPath = output.stderr().match(/^log: (.+)$/m)?.[1];
+    expect(logPath).toBeTruthy();
+    expect((await stat(logPath!)).mode & 0o777).toBe(0o600);
+    expect((await stat(dirname(logPath!))).mode & 0o777).toBe(0o700);
+  });
+
+  it("fails closed and removes a passing worktree when durable logging crashes", async () => {
+    const repo = await repository();
+    const path = await config(repo, "PASS");
+    await writeFile(join(repo, ".git", "closedloop"), "blocks the log directory\n");
+    const output = capture();
+    expect(await main(["--json", path])).toBe(1);
+    expect(JSON.parse(output.stdout())).toMatchObject({ outcome: "aborted", attempts: 1 });
+    expect(output.stdout().trim().split("\n")).toHaveLength(1);
+    const worktrees = await sh("git", ["worktree", "list", "--porcelain"], repo, 5_000);
+    expect(worktrees.stdout.match(/^worktree /gm)).toHaveLength(1);
+    const branches = await sh("git", ["branch", "--list", "closedloop/*"], repo, 5_000);
+    expect(branches.stdout.trim()).toBe("");
   });
 
   it.skipIf(process.platform === "win32")("cleans an isolated worktree on SIGINT", async () => {
@@ -157,7 +175,7 @@ describe("CLI isolation", () => {
         args: ["-e", "process.exit(1)", "{{prompt}}"],
       },
     }));
-    const child = spawn(process.execPath, ["--import", "tsx", "src/cli.ts", path], {
+    const child = spawn(process.execPath, ["--import", "tsx", "src/cli.ts", "--keep", path], {
       cwd: process.cwd(),
       stdio: ["ignore", "pipe", "pipe"],
     });
