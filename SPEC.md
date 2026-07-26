@@ -1,4 +1,6 @@
-# closedloop v1 — build spec
+# Historical closedloop v0.1.0 build specification
+
+> This document records the pre-v0.2.0 contract. Version 0.2.0 replaces stdout verdicts with `out/verdict.json`; see [MIGRATING.md](MIGRATING.md) and the current README.
 
 You are building v1 of `closedloop`, a small TypeScript CLI. Read this whole
 document before writing code. Where this spec is explicit, follow it exactly.

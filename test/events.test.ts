@@ -37,12 +37,18 @@ describe("stored run state", () => {
     await expect(readEvents(path)).rejects.toThrow(/corrupt event stream.*line 2/i);
   });
 
-  it("rejects structurally incomplete terminal and command events", () => {
+  it("rejects structurally incomplete terminal, command, and block events", () => {
     const started = JSON.stringify(event("run_started", { pid: 1 }));
     expect(() => parseEventLines([started, JSON.stringify(event("run_finished"))]))
       .toThrow(/terminal outcome/i);
     expect(() => parseEventLines([started, JSON.stringify(event("worker_exited", {
       job: "job", attempt: 1,
     }))])).toThrow(/command result/i);
+    expect(() => parseEventLines([started, JSON.stringify(event("block_started", {
+      job: "job", kind: "run", name: "worker",
+    }))])).toThrow(/block event/i);
+    expect(parseEventLines([started, JSON.stringify(event("block_finished", {
+      job: "job", attempt: 1, kind: "run", name: "worker", stepIndex: 1, ok: true,
+    }))])).toHaveLength(2);
   });
 });

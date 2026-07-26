@@ -1,13 +1,19 @@
 {
   "name": "closedloop",
-  "version": "0.1.0",
-  "description": "A fail-closed worker and reviewer loop for code changes.",
+  "version": "0.2.0",
+  "description": "Composable, fail-closed agent workflow blocks for TypeScript.",
   "type": "module",
   "bin": {
     "closedloop": "dist/cli.js"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
   "files": [
     "dist"
   ],

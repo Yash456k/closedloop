@@ -1,143 +1,203 @@
-import { createHash } from "node:crypto";
 import type { Evidence } from "./evidence.js";
+import {
+  agent, createRunContext, loop, run, seq,
+  type AgentDef, type Block, type BlockEvent, type Condition, type RunContext,
+} from "./blocks.js";
+import { verdictPassed } from "./conditions.js";
 import type { RunResult, Runner } from "./runner.js";
 
+/** A measured pass or fail used in compatibility logs. */
 export type Verdict = { kind: "pass" } | { kind: "fail"; feedback: string };
+
+/** One CLI compatibility attempt assembled from block execution. */
 export interface Attempt {
-  n: number; prompt: string; worker: RunResult; diff: string; postReviewDiff?: string;
-  checks: { command: string; result: RunResult }[]; reviewer: RunResult | null; verdict: Verdict;
+  n: number;
+  prompt: string;
+  worker: RunResult;
+  diff: string;
+  postReviewDiff?: string;
+  checks: { command: string; result: RunResult }[];
+  reviewer: RunResult | null;
+  verdict: Verdict;
 }
+
+/** A terminal CLI job outcome preserved from v0.1.0. */
 export type Outcome =
   | { kind: "passed"; attempts: Attempt[] }
   | { kind: "exhausted"; attempts: Attempt[] }
   | { kind: "limitCycle"; attempts: Attempt[] }
   | { kind: "aborted"; reason: string; attempts: Attempt[] };
-export interface LoopEvent { type: string; attempt?: number; [key: string]: unknown }
-export interface LoopOptions {
-  task: string; repo: string; maxAttempts: number; timeoutMs: number; worker: Runner;
-  reviewer?: Runner; checks?: Runner[]; contextText?: string; constraints?: string[];
+
+/** Inputs used by the JSON CLI adapter to build a block workflow. */
+export interface JobExecutionOptions {
+  task: string;
+  repo: string;
+  runId: string;
+  runDir: string;
+  maxAttempts: number;
+  timeoutMs: number;
+  worker: AgentDef;
+  reviewer?: AgentDef;
+  resolveRunner: (agent: AgentDef) => Runner;
+  checks: Runner[];
   collectEvidence: (repo: string) => Promise<Evidence>;
-  event?: (event: LoopEvent) => Promise<void>;
+  event?: (event: BlockEvent) => Promise<void>;
 }
-const verdictPattern = /^VERDICT:\s*(PASS|FAIL)\s*$/gm;
-const maxReviewerDiffBytes = 100 * 1024;
-const emit = async (options: LoopOptions, event: LoopEvent) => options.event?.(event);
-const strip = (s: string) => s.replace(/^VERDICT:\s*(PASS|FAIL)\s*$(?:\r?\n)?/gm, "").trim();
 
-export function parseVerdict(stdout: string): Verdict {
-  const matches = [...stdout.matchAll(verdictPattern)];
-  const finalLine = stdout.trimEnd().split(/\r?\n/).at(-1) ?? "";
-  const final = /^VERDICT:\s*(PASS|FAIL)\s*$/.exec(finalLine);
-  if (matches.length > 1) return {
-    kind: "fail",
-    feedback: ["reviewer produced multiple verdict lines", strip(stdout)].filter(Boolean).join("\n\n"),
-  };
-  if (!final) {
-    const reason = matches.length
-      ? "reviewer output continued after its verdict; the final line must be VERDICT: PASS or VERDICT: FAIL"
-      : "reviewer produced no parseable verdict";
-    return { kind: "fail", feedback: [reason, strip(stdout)].filter(Boolean).join("\n\n") };
-  }
-  return final[1] === "PASS" ? { kind: "pass" } : { kind: "fail", feedback: strip(stdout) };
+interface Measurement {
+  diff: string;
+  state?: string;
+  postReviewDiff?: string;
+  checks: Attempt["checks"];
 }
-function material(options: LoopOptions): string {
-  if (options.contextText?.startsWith("BEGIN CLOSEDLOOP INJECTED CONTEXT")) return options.contextText;
-  return [
-    "BEGIN CLOSEDLOOP INJECTED CONTEXT",
-    options.contextText ?? "",
-    options.constraints?.length ? `BEGIN CONSTRAINTS\n${options.constraints.map((x) => `- ${x}`).join("\n")}\nEND CONSTRAINTS` : "",
-    "END CLOSEDLOOP INJECTED CONTEXT",
-  ].filter(Boolean).join("\n\n");
+
+const reviewerDiffLimit = 100 * 1024;
+const pass: Condition = async () => true;
+
+function commandFailure(name: string, result: RunResult): string | null {
+  if (result.timedOut) return `${name} timed out`;
+  if (result.exitCode === null) return `${name} crashed`;
+  if (result.exitCode !== 0) return `${name} exited with code ${result.exitCode}`;
+  return null;
 }
-function reviewPrompt(options: LoopOptions, diff: string): string {
+
+async function emit(ctx: RunContext, event: BlockEvent): Promise<void> {
+  await ctx.event?.({ ...event, ...(ctx.currentAttempt ? { attempt: ctx.currentAttempt } : {}) });
+}
+
+function stage(kind: string, name: string, perform: Block["execute"]): Block {
+  return { kind, name, async execute(ctx) {
+    const stepIndex = Math.max(1, ctx.stepIndex);
+    await emit(ctx, { type: "block_started", kind, name, stepIndex });
+    try {
+      const result = await perform(ctx);
+      await emit(ctx, { type: "block_finished", kind, name, stepIndex, ok: result.ok });
+      return result;
+    } catch (error) {
+      await emit(ctx, { type: "block_finished", kind, name, stepIndex, ok: false });
+      throw error;
+    }
+  } };
+}
+
+function reviewerPrompt(options: JobExecutionOptions, ctx: RunContext, diff: string): string {
   return [
-    "Independently review actual changes against the task and supplied context.",
-    "Return FAIL if any constraint is violated. Use FAIL for uncertainty.",
-    "End with exactly: VERDICT: PASS or VERDICT: FAIL",
-    `Task:\n${options.task}`, material(options),
+    "Independently review the actual repository changes against the task and supplied context.",
+    "Write exactly one JSON object to out/verdict.json using this schema:",
+    '{ "verdict": "pass" | "fail", "feedback"?: string }',
+    "Use fail for uncertainty. Return FAIL if any constraint is violated.",
+    "Your stdout is diagnostic only and cannot decide completion.",
+    `Task:\n${options.task}`,
     `Diff:\n${diff}`,
+    `The absolute output directory is: ${ctx.currentStep?.outDir ?? "the step out directory"}`,
   ].filter(Boolean).join("\n\n");
 }
-function failureFingerprint(attempt: Attempt): string {
-  const failing = attempt.checks.filter((c) => c.result.timedOut || c.result.exitCode !== 0)
-    .map((c) => `${c.command}:${c.result.timedOut ? "timeout" : String(c.result.exitCode)}`).sort();
-  const value = failing.length ? failing.join("\n")
-    : attempt.verdict.kind === "fail" ? attempt.verdict.feedback.trim().replace(/\s+/g, " ").toLowerCase() : "";
-  return createHash("sha256").update(value).digest("hex");
-}
 
-/** Runs one fail-closed job, with checks-only acceptance when configured. */
-export async function loop(options: LoopOptions): Promise<Outcome> {
-  const attempts: Attempt[] = [];
-  const repeats = new Map<string, number>();
-  let prompt = [options.task, material(options)].filter(Boolean).join("\n\n");
-  for (let n = 1; n <= options.maxAttempts; n += 1) {
-    await emit(options, { type: "attempt_started", attempt: n });
-    await emit(options, { type: "worker_started", attempt: n });
-    const worker = await options.worker.run(prompt, options.repo, options.timeoutMs);
-    await emit(options, { type: "worker_exited", attempt: n, result: worker });
+/** Executes one legacy JSON-config job entirely through composable blocks. */
+export async function executeJob(options: JobExecutionOptions): Promise<Outcome> {
+  const measurements = new Map<number, Measurement>();
+  const ctx = await createRunContext({
+    task: options.task, worktree: options.repo, runId: options.runId, runDir: options.runDir,
+    timeoutMs: options.timeoutMs, event: options.event, runner: options.resolveRunner,
+  });
+  ctx.detectLimitCycle = true;
+  ctx.emitLegacyEvents = true;
+
+  const workerCall = run(options.worker, { role: "worker" });
+  let workerBlockResult: Awaited<ReturnType<typeof workerCall.execute>> = { ok: true };
+  const workerStage = stage("adapter", "worker", async (runCtx) => {
+    workerBlockResult = await workerCall.execute(runCtx);
+    return { ok: true };
+  });
+
+  const measure = stage("measure", "evidence", async (runCtx) => {
     let evidence = await options.collectEvidence(options.repo);
-    const checks: Attempt["checks"] = [];
-    let verdict: Verdict | null = null;
-    if (worker.timedOut || worker.exitCode !== 0) verdict = { kind: "fail", feedback: worker.timedOut
-      ? "worker timed out" : worker.exitCode === null ? "worker crashed" : `worker exited with code ${worker.exitCode}` };
-    else if (!evidence.diff.trim()) verdict = { kind: "fail", feedback: "no changes were made" };
-    if (!verdict && (options.checks?.length ?? 0)) {
-      await emit(options, { type: "checks_started", attempt: n });
-      for (const check of options.checks!) {
+    const checks: Measurement["checks"] = [];
+    const measurement: Measurement = { ...evidence, checks };
+    measurements.set(runCtx.currentAttempt, measurement);
+    runCtx.attemptDiff = evidence.diff;
+    const workerStep = [...runCtx.steps].reverse().find(
+      (item) => item.attempt === runCtx.currentAttempt && item.role === "worker",
+    );
+    const workerFailure = workerBlockResult.feedback
+      ?? (workerStep ? commandFailure("worker", workerStep.result) : "worker did not run");
+    if (workerFailure) {
+      return { ok: false, feedback: workerFailure };
+    }
+    if (!evidence.diff.trim()) {
+      return { ok: false, feedback: "no changes were made" };
+    }
+    if (options.checks.length) {
+      await emit(runCtx, { type: "checks_started" });
+      for (const check of options.checks) {
         const result = await check.run("", options.repo, options.timeoutMs);
         checks.push({ command: check.name, result });
-        await emit(options, { type: "check_result", attempt: n, command: check.name, result });
+        await emit(runCtx, { type: "check_result", command: check.name, result });
       }
       evidence = await options.collectEvidence(options.repo);
-      const failed = checks.filter((c) => c.result.timedOut || c.result.exitCode !== 0);
-      if (failed.length) verdict = { kind: "fail", feedback: failed.map((c) => [
-        `check failed: ${c.command}`, c.result.timedOut ? "check timed out" : `exit code: ${String(c.result.exitCode)}`,
-        c.result.stdout, c.result.stderr,
-      ].filter(Boolean).join("\n")).join("\n\n") };
-      else {
-        if (!evidence.diff.trim()) verdict = { kind: "fail", feedback: "changes disappeared after checks" };
-        else if (!options.reviewer) verdict = { kind: "pass" };
+      measurement.diff = evidence.diff; measurement.state = evidence.state;
+      runCtx.attemptDiff = evidence.diff;
+      const failed = checks.filter((item) => item.result.timedOut || item.result.exitCode !== 0);
+      if (failed.length) {
+        const feedback = failed.map((item) => [
+          `check failed: ${item.command}`,
+          item.result.timedOut ? "check timed out" : `exit code: ${String(item.result.exitCode)}`,
+          item.result.stdout, item.result.stderr,
+        ].filter(Boolean).join("\n")).join("\n\n");
+        const failureKey = failed.map((item) =>
+          `${item.command}:${item.result.timedOut ? "timeout" : String(item.result.exitCode)}`).sort().join("\n");
+        return { ok: false, feedback, failureKey };
+      }
+      if (!evidence.diff.trim()) {
+        return { ok: false, feedback: "changes disappeared after checks" };
       }
     }
-    let reviewer: RunResult | null = null;
-    let postReviewDiff: string | undefined;
-    if (!verdict && options.reviewer) {
-      const bytes = Buffer.from(evidence.diff);
-      const truncated = bytes.length > maxReviewerDiffBytes;
-      if (truncated) verdict = {
-        kind: "fail", feedback: `diff exceeds reviewer limit (${maxReviewerDiffBytes} bytes); refusing an incomplete review`,
-      };
-      else {
-        await emit(options, { type: "reviewer_started", attempt: n });
-        reviewer = await options.reviewer.run(reviewPrompt(options, evidence.diff), options.repo, options.timeoutMs);
-        await emit(options, { type: "reviewer_exited", attempt: n, result: reviewer });
-        verdict = parseVerdict(reviewer.stdout);
-        if (reviewer.timedOut || reviewer.exitCode !== 0) verdict = { kind: "fail", feedback: [
-          reviewer.timedOut ? "reviewer timed out" : `reviewer exited with code ${String(reviewer.exitCode)}`, strip(reviewer.stdout),
-        ].filter(Boolean).join("\n\n") };
-        const after = await options.collectEvidence(options.repo);
-        postReviewDiff = after.diff;
-        if (after.diff !== evidence.diff || after.state !== evidence.state) verdict = {
-          kind: "fail", feedback: "reviewer changed the working tree; reviewer processes must be read-only",
-        };
+    if (options.reviewer && Buffer.byteLength(evidence.diff) > reviewerDiffLimit) {
+      return { ok: false, feedback: `diff exceeds reviewer limit (${reviewerDiffLimit} bytes); refusing an incomplete review` };
+    }
+    return { ok: true };
+  });
+
+  const children: Block[] = [workerStage, measure];
+  if (options.reviewer) {
+    const reviewerCall = run(options.reviewer, {
+      role: "reviewer",
+      prompt: (runCtx) => reviewerPrompt(options, runCtx, measurements.get(runCtx.currentAttempt)?.diff ?? ""),
+    });
+    children.push(reviewerCall, stage("measure", "reviewer-mutation", async (runCtx) => {
+      const before = measurements.get(runCtx.currentAttempt)!;
+      const after = await options.collectEvidence(options.repo);
+      before.postReviewDiff = after.diff;
+      if (after.diff !== before.diff || after.state !== before.state) {
+        return { ok: false, feedback: "reviewer changed the working tree; reviewer processes must be read-only" };
       }
-    }
-    verdict ??= { kind: "fail", feedback: "no objective decider produced a verdict" };
-    const attempt = { n, prompt, worker, diff: evidence.diff, postReviewDiff, checks, reviewer, verdict };
-    attempts.push(attempt);
-    let repeat = 0;
-    let fingerprint: string | undefined;
-    if (verdict.kind === "fail") {
-      fingerprint = failureFingerprint(attempt);
-      repeat = (repeats.get(fingerprint) ?? 0) + 1;
-      repeats.set(fingerprint, repeat);
-    }
-    await emit(options, { type: "verdict", attempt: n, verdict, repeat, ...(fingerprint ? { fingerprint } : {}) });
-    await emit(options, { type: "attempt_finished", attempt: n, outcome: verdict.kind, diff: evidence.diff });
-    if (verdict.kind === "pass") return { kind: "passed", attempts };
-    if (repeat >= 3) return { kind: "limitCycle", attempts };
-    prompt += `\n\nReviewer feedback from the previous attempt:\n${verdict.feedback}`;
+      return { ok: true };
+    }));
   }
+
+  const workflow = loop({
+    body: seq(children),
+    until: options.reviewer ? verdictPassed() : pass,
+    max: options.maxAttempts,
+  });
+  const result = await workflow.execute(ctx);
+  const attempts: Attempt[] = ctx.iterations.map((iteration) => {
+    const worker = ctx.steps.find((item) => item.attempt === iteration.attempt && item.role === "worker");
+    if (!worker) throw new Error(`missing worker step for attempt ${iteration.attempt}`);
+    const reviewer = ctx.steps.find((item) => item.attempt === iteration.attempt && item.role === "reviewer");
+    const measured = measurements.get(iteration.attempt) ?? { diff: "", checks: [] };
+    return {
+      n: iteration.attempt,
+      prompt: worker.prompt,
+      worker: worker.result,
+      diff: measured.diff,
+      ...(measured.postReviewDiff === undefined ? {} : { postReviewDiff: measured.postReviewDiff }),
+      checks: measured.checks,
+      reviewer: reviewer?.result ?? null,
+      verdict: iteration.passed ? { kind: "pass" } : { kind: "fail", feedback: iteration.feedback ?? "condition was not satisfied" },
+    };
+  });
+  if (result.ok) return { kind: "passed", attempts };
+  if (result.terminal === "limitCycle") return { kind: "limitCycle", attempts };
   return { kind: "exhausted", attempts };
 }

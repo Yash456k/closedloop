@@ -17,7 +17,7 @@ jobs:
       - run: npm run check
       - name: Enforce source line budget
         run: |
-          python3 -c 'from pathlib import Path; total=sum(p.read_text().count("\n") for p in Path("src").glob("*.ts")); print(total); assert total < 1100'
+          python3 -c 'from pathlib import Path; total=sum(p.read_text().count("\n") for p in Path("src").glob("*.ts")); print(total); assert total < 1600'
       - run: npm test
       - run: npm run build
       - name: Verify installed CLI entrypoint

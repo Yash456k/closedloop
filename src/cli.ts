@@ -8,7 +8,8 @@ import { fileURLToPath } from "node:url";
 import { loadConfig } from "./config.js";
 import { eventWriter, listRunIds, parseEventLines, readEventLines, readEvents, runState } from "./events.js";
 import { collectEvidence, snapshotTree } from "./evidence.js";
-import { loop, type LoopEvent, type Outcome } from "./loop.js";
+import { agent, type BlockEvent } from "./blocks.js";
+import { executeJob, type Outcome } from "./loop.js";
 import { checkRunner, commandRunner, type RunResult, type Runner } from "./runner.js";
 import { sh, terminateChildren } from "./sh.js";
 
@@ -43,7 +44,7 @@ function bounded(value: string, verbose: boolean) {
   };
   return { bytes, omitted: true };
 }
-function eventData(event: LoopEvent, verbose: boolean): Record<string, unknown> {
+function eventData(event: BlockEvent, verbose: boolean): Record<string, unknown> {
   const copy = { ...event };
   const result = copy.result as RunResult | undefined;
   const prompt = typeof copy.prompt === "string" ? copy.prompt : undefined;
@@ -253,12 +254,20 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
         if (interrupted) throw new Error("interrupted"); const result = await r.run(prompt, cwd, timeout);
         if (interrupted) throw new Error("interrupted"); return result;
       } });
-      const outcome = await loop({
-        task: job.task, repo: runRepo, maxAttempts: job.maxAttempts, timeoutMs: job.timeoutSeconds * 1000,
-        worker: guard(commandRunner("worker", job.worker)),
-        reviewer: job.reviewer ? guard(commandRunner("reviewer", job.reviewer)) : undefined,
-        checks: job.checks.map((c) => guard(checkRunner(c))), contextText: job.contextText,
-        constraints: job.constraints, collectEvidence: (repo) => collectEvidence(repo, jobBaseline),
+      const agentContext = job.contextText;
+      const workerDefinition = agent(`${job.name}:worker`, { ...job.worker, context: agentContext });
+      const reviewerDefinition = job.reviewer
+        ? agent(`${job.name}:reviewer`, { ...job.reviewer, context: agentContext }) : undefined;
+      const outcome = await executeJob({
+        task: job.task, repo: runRepo, runId, runDir,
+        maxAttempts: job.maxAttempts, timeoutMs: job.timeoutSeconds * 1000,
+        worker: workerDefinition,
+        reviewer: reviewerDefinition,
+        resolveRunner: (definition) => guard(commandRunner(definition.name, {
+          command: definition.command, args: [...definition.args],
+        })),
+        checks: job.checks.map((c) => guard(checkRunner(c))),
+        collectEvidence: (repo) => collectEvidence(repo, jobBaseline),
         event: async (event) => writer!.write({ ...eventData(event, job.verbose), job: job.name } as never),
       });
       requireActive();

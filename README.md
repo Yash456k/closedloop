@@ -1,152 +1,245 @@
 # closedloop
 
-`closedloop` runs coding jobs through a worker, deterministic checks, and an
-optional independent reviewer. It fails closed: worker output never authorizes
-completion, empty changes never pass, and ambiguous reviewer output is failure.
+`closedloop` is a fail-closed agent workflow package for TypeScript, with a JSON CLI built from the same composable blocks.
 
-ClosedLoop supports Linux and macOS and requires Node.js 20+.
+The completion invariant is strict:
 
-## Install and run
+> Loop termination is determined by files and command measurements, never by an agent's stdout.
 
-```sh
-npm install --save-dev closedloop
-npx closedloop ./closedloop.json
+An agent may print any claim it wants. Conditions cannot read agent stdout, stderr, or `RunResult`, so those claims cannot authorize completion.
+
+## Install
+
+```bash
+npm install closedloop
 ```
 
-Jobs run in order against accumulated content, but each job is judged against a
-fresh content-tree snapshot taken when that job starts. Each job's resolved
-`isolate` value is honored: isolated jobs run in one run-owned Git worktree;
-non-isolated jobs run in the original checkout. ClosedLoop transfers current
-content when switching between them. A passing run that used isolation leaves
-its final accumulated content in the retained worktree and branch. A failed
-isolated worktree is removed unless `--keep` is used; direct-checkout changes
-cannot be rolled back. The run stops at the first failure. ClosedLoop never
-commits or merges changes.
+Node.js 20+ is required. Linux and macOS are supported.
 
-## Configuration
+## JSON CLI
+
+JSON remains the primary path for the built-in repository worker/reviewer preset.
 
 ```json
 {
-  "repo": ".",
+  "repo": "/absolute/path/to/repository",
   "defaults": {
-    "maxAttempts": 4,
-    "timeoutSeconds": 300,
-    "isolate": true,
-    "verbose": false,
-    "contextLimitBytes": 61440,
     "worker": {
       "command": "codex",
       "args": ["exec", "--sandbox", "workspace-write", "{{prompt}}"]
     },
     "reviewer": {
       "command": "codex",
-      "args": ["exec", "--sandbox", "read-only", "{{prompt}}"]
+      "args": ["exec", "--sandbox", "workspace-write", "{{prompt}}"]
     },
-    "checks": ["npm run check", "npm test"]
+    "checks": ["npm test"],
+    "maxAttempts": 3,
+    "timeoutSeconds": 900,
+    "isolate": true,
+    "verbose": false,
+    "context": ["docs/spec.md"],
+    "constraints": ["Do not change the public response schema"]
   },
   "jobs": [
-    {
-      "name": "implementation",
-      "task": "Implement the feature described by the API specification.",
-      "context": ["docs/api.md", "src/types.ts"],
-      "constraints": ["do not modify src/legacy/**"]
-    },
-    {
-      "name": "documentation",
-      "task": "Update the public documentation for the implemented feature.",
-      "checks": ["npm run check"],
-      "reviewer": {
-        "command": "codex",
-        "args": ["exec", "--sandbox", "read-only", "{{prompt}}"]
-      }
-    }
+    { "name": "implementation", "task": "Implement the requested feature." }
   ]
 }
 ```
 
-Values on a job override `defaults`; unset values inherit. Defaults are
-`maxAttempts: 3`, `timeoutSeconds: 300`, `isolate: true`, `verbose: false`, and
-`contextLimitBytes: 61440` (60 KiB). Context paths are repository-relative.
-ClosedLoop reads and size-checks every context file while loading configuration,
-before any worker, check, or reviewer command starts. The limit covers the
-complete delimited block, including file labels and constraints; it never
-truncates. Context and constraints are included in both agent prompts.
+Run it:
 
-Every job needs a worker and an objective decider. A reviewer may be omitted
-only when `checks` is non-empty. In that checks-only mode, a non-empty diff and
-all checks passing decides success. An empty diff can never pass.
-
-Commands are direct argv execution with `shell:false`. `{{prompt}}` must occupy
-one complete worker/reviewer argument. Check strings use a small argv parser;
-shell expansion, pipes, redirects, interpolation, and operators are rejected.
-All checks run, even after an earlier check fails.
-
-The reviewer's final non-empty line must be `VERDICT: PASS` or `VERDICT: FAIL`,
-and it must be the only verdict line. Any trailing output or conflicting verdict
-is ambiguous and fails. Nonzero exits, timeouts, malformed output, uncertainty,
-and reviewer repository mutation fail the attempt. Three identical failures
-within one job end it as `limitCycle`. A diff too large to provide in full is
-rejected rather than silently truncated into an incomplete review.
-
-Full final logs are protected under the repository's common Git metadata.
-Live append-only NDJSON is stored at
-`.git/closedloop/runs/<runId>/events.ndjson`; directories use mode 0700 and
-files 0600. Non-verbose job events contain only bounded output/diff heads and
-byte counts. `verbose: true` affects only that job.
-
-## Inspecting runs
-
-```sh
-closedloop runs
-closedloop status [runId]
-closedloop watch [runId]
+```bash
+closedloop closedloop.json
+closedloop --json closedloop.json
+closedloop --keep closedloop.json
 ```
 
-Omitting `runId` selects the newest run. `status` is a bounded snapshot and
-never watches. `watch` tails live events until the run finishes; an observed
-crash ends watch with exit code 4. Each command accepts `--json`; watch then
-emits the exact stored NDJSON lines. State is
-`finished` when `run_finished` exists, `running` when the stored PID is alive,
-and otherwise `crashed`. A hard kill intentionally leaves no `run_finished`.
+`defaults` are merged into every job before validation; job keys override defaults. A v0.1.0 flat config is still accepted and becomes one job named `default`.
 
-Normal `--json` execution writes exactly one report object to stdout; progress
-and paths stay on stderr.
+Every resolved job must have at least one objective decider: a reviewer writing `verdict.json`, or one or more deterministic checks. Jobs run sequentially and stop at the first non-passing outcome. Accepted repository content accumulates, while every job receives a fresh measured baseline. `isolate` remains a job-level setting.
 
-## Exit codes
+Only an argv element exactly equal to `{{prompt}}` is substituted. Missing placeholders, duplicate placeholders, and substring use are rejected. Commands are spawned directly with `shell: false`.
 
-| Code | Meaning |
-|---:|---|
-| 0 | passed |
-| 2 | attempts exhausted |
-| 3 | repeated-failure limit cycle |
-| 4 | aborted, including SIGINT/SIGTERM |
-| 5 | configuration or invocation error |
+## Library API
 
-## Migrating from 0.0.2 to 0.1.0
+The four blocks are `agent`, `run`, `seq`, and `loop`:
 
-The 0.0.2 flat configuration remains accepted and is wrapped as one job named
-`default`. New configurations should move shared keys into `defaults` and put
-`task` plus a unique `name` in each `jobs` entry. A reviewer is still valid
-without checks; checks without a reviewer are now also valid. A configuration
-with neither is rejected.
+```ts
+import { agent, run, seq, loop, verdictPassed } from "closedloop";
 
-Flat compatibility example:
+const worker = agent("worker", {
+  command: "codex",
+  args: ["exec", "--sandbox", "workspace-write", "{{prompt}}"],
+});
+const reviewer = agent("reviewer", {
+  command: "codex",
+  args: ["exec", "{{prompt}}"],
+});
 
-```json
-{
-  "task": "Add a divide function.",
-  "repo": ".",
-  "worker": { "command": "codex", "args": ["exec", "{{prompt}}"] },
-  "reviewer": { "command": "codex", "args": ["exec", "{{prompt}}"] }
+export default loop({
+  body: seq([run(worker), run(reviewer)]),
+  until: verdictPassed(),
+  max: 3,
+});
+```
+
+The repository copy of this example is [`examples/review-loop.ts`](https://github.com/Yash456k/closedloop/blob/main/examples/review-loop.ts).
+
+Run that repository example directly against Codex:
+
+```bash
+npx tsx examples/review-loop.ts "Implement the requested change and verify it."
+```
+
+Execute a workflow with task text supplied at invocation time:
+
+```ts
+import { execute } from "closedloop";
+import workflow from "./review-loop.js";
+
+const result = await execute(workflow, {
+  task: "Implement the cache invalidation feature.",
+  worktree: process.cwd(),
+});
+
+if (!result.ok) process.exitCode = 1;
+```
+
+The task lives at `ctx.task`; it is never baked into a reusable workflow.
+
+### The four blocks
+
+- `agent(name, { command, args, context? })` declares a reusable command-backed agent. `context` is static prompt material, not a retained provider transcript.
+- `run(agentDef, options?)` invokes one agent. A custom prompt can read the current `RunContext`, for example `run(reviewer, { prompt: (ctx) => `Review this work.\n\n${ctx.task}` })`.
+- `seq(blocks)` executes blocks in order and stops at the first failure.
+- `loop({ body, until, max })` repeats a block until measured state passes or the required positive integer `max` is reached.
+
+Blocks implement:
+
+```ts
+interface Block {
+  readonly kind: string;
+  execute(ctx: RunContext): Promise<BlockResult>;
 }
 ```
 
-## Credentials and non-goals
+Blocks nest freely. A loop body may be a sequence, and a sequence may contain another bounded loop.
 
-Children inherit the caller's environment, but ClosedLoop does not print or
-store environment variables. Configure agents with the minimum credentials
-they need.
+### Step input and output
 
-ClosedLoop does not support Windows natively, plugins, strategy systems,
-post-run hooks, audit or resume modes, cost tracking, commits, pushes, pull
-requests, publishing, deployment, or parallel jobs.
+Every `run()` receives protected containers:
+
+```text
+.git/closedloop/runs/<runId>/steps/<n>/in/
+.git/closedloop/runs/<runId>/steps/<n>/out/
+```
+
+The generated prompt supplies the absolute paths and requires the agent to read from `in/` and write artifacts to `out/`. Repository edits still happen in the shared working tree.
+
+By default, the previous step's entire `out/` tree is copied into the next step's `in/`. Explicit wiring replaces that default:
+
+```ts
+run(reviewer, {
+  inputs: { "spec.md": "steps/2/out/design.md" },
+});
+```
+
+Step directories are mode `0700`; copied and produced files are normalized to `0600`. Symlinks and other special output entries are rejected. Agents receive private temporary `in/` and `out/` mirrors so sandboxed providers never write directly into Git metadata; validated outputs are copied into the canonical run directory before conditions execute.
+
+For `codex exec` agents, ClosedLoop supplies the dynamic step output directory through `--add-dir`. If no Codex sandbox option was specified, it selects `workspace-write`; an explicit sandbox choice is preserved.
+
+### Conditions
+
+Conditions receive only a `StateView`:
+
+```ts
+interface StateView {
+  worktree: string;
+  readFile(path: string): Promise<string | null>;
+  exists(path: string): Promise<boolean>;
+  runCommand(cmd: Command): Promise<{ exitCode: number | null; output: string }>;
+  stepOut(stepIndex: number, path: string): Promise<string | null>;
+}
+```
+
+Built-ins:
+
+- `verdictPassed(file = "verdict.json")` reads the latest step output and passes only for an exact lowercase `"pass"` verdict.
+- `checksPass(commands)` runs direct commands and passes only when every command exits `0`.
+- `fileExists(path)` measures a repository-relative file.
+
+`StateView` deliberately does **not** expose agent stdout, stderr, step command results, or the complete Run result. Command output obtained through `runCommand` is a measurement; an agent's own output is only a claim.
+
+## Reviewer verdict file
+
+A reviewer must write this file into its step `out/` directory:
+
+```json
+{ "verdict": "pass", "feedback": "optional explanation" }
+```
+
+or:
+
+```json
+{ "verdict": "fail", "feedback": "what must change" }
+```
+
+The following all fail closed:
+
+- missing `verdict.json`
+- malformed JSON or malformed fields
+- any verdict other than exactly `"pass"`
+- reviewer timeout, crash, or nonzero exit
+- reviewer mutation of the repository
+- missing, incomplete, ambiguous, or oversized evidence
+
+Failure feedback from the verdict file and failing check output is appended to the next attempt's prompt. Reviewer stdout is retained only as diagnostic evidence and never parsed for completion.
+
+See [`MIGRATING.md`](https://github.com/Yash456k/closedloop/blob/main/MIGRATING.md) for the v0.1.0 breaking change.
+
+## Events and inspection
+
+Events are appended to:
+
+```text
+.git/closedloop/runs/<runId>/events.ndjson
+```
+
+Each line is written and fsynced while execution is active. v0.1.0 event shapes remain, with two additions:
+
+- `block_started`: `kind`, `name`, and `stepIndex`
+- `block_finished`: `kind`, `name`, `stepIndex`, and `ok`
+
+Inspect without blocking:
+
+```bash
+closedloop runs
+closedloop status [runId]
+closedloop status [runId] --json
+closedloop watch [runId]
+closedloop watch [runId] --json
+```
+
+`watch --json` forwards the stored NDJSON exactly. Non-verbose jobs omit full prompt, output, feedback, and diff bodies.
+
+Observable states are `running`, `finished`, and `crashed`. Terminal outcomes and exit codes remain:
+
+| Outcome | Exit |
+|---|---:|
+| `passed` | 0 |
+| `exhausted` | 2 |
+| `limitCycle` | 3 |
+| `aborted` | 4 |
+| invalid configuration/usage | 5 |
+
+## Isolation and safety
+
+Isolated jobs run in temporary Git worktrees. Failed worktrees are removed unless `--keep` is supplied; passing worktrees are retained for inspection and merge. Cleanup uncertainty aborts rather than claiming success.
+
+Run directories are `0700`; events and reports are `0600`. Context files are repository-relative, loaded before execution, and rejected above 60 KiB rather than silently truncated. Runtime dependency: Zod only.
+
+## Non-goals for v0.2.0
+
+Not included: parallel blocks, branching, backtrack routing, persistent agent transcripts, multiple reviewers, crash resume, cost tracking, or a workflow-file loader.
+
+Conditions cannot read agent stdout by design: a model's statement about completion is not a measurement of repository or artifact state.

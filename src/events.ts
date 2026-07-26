@@ -46,7 +46,7 @@ export function parseEventLines(lines: string[]): StoredEvent[] {
   const known = new Set([
     "run_started", "job_started", "attempt_started", "worker_started", "worker_exited",
     "checks_started", "check_result", "reviewer_started", "reviewer_exited", "verdict",
-    "attempt_finished", "job_finished", "run_finished",
+    "attempt_finished", "job_finished", "run_finished", "block_started", "block_finished",
   ]);
   const events = lines.map((line, index) => {
     let value: unknown;
@@ -73,7 +73,9 @@ export function parseEventLines(lines: string[]): StoredEvent[] {
     if (jobEvent && (typeof event.job !== "string" || !event.job)) {
       throw new Error(`corrupt event stream: missing job on line ${index + 1}`);
     }
-    const attemptEvent = !["run_started", "run_finished", "job_started", "job_finished"].includes(event.type);
+    const attemptEvent = ![
+      "run_started", "run_finished", "job_started", "job_finished", "block_started", "block_finished",
+    ].includes(event.type);
     if (attemptEvent && (!Number.isInteger(event.attempt) || (event.attempt as number) < 1)) {
       throw new Error(`corrupt event stream: missing attempt on line ${index + 1}`);
     }
@@ -97,6 +99,13 @@ export function parseEventLines(lines: string[]): StoredEvent[] {
       const verdict = event.verdict as { kind?: unknown } | undefined;
       if (!verdict || !new Set(["pass", "fail"]).has(String(verdict.kind)) || !Number.isInteger(event.repeat)) {
         throw new Error(`corrupt event stream: invalid verdict on line ${index + 1}`);
+      }
+    }
+    if (event.type === "block_started" || event.type === "block_finished") {
+      if (typeof event.kind !== "string" || !event.kind || typeof event.name !== "string" || !event.name
+        || !Number.isInteger(event.stepIndex) || (event.stepIndex as number) < 1
+        || (event.type === "block_finished" && typeof event.ok !== "boolean")) {
+        throw new Error(`corrupt event stream: invalid block event on line ${index + 1}`);
       }
     }
     return event as StoredEvent;

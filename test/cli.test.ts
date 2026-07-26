@@ -12,6 +12,13 @@ afterEach(() => {
   for (const spy of spies.splice(0)) spy.mockRestore();
 });
 
+const verdictScript = (verdict: "PASS" | "FAIL") => [
+  "const fs=require('node:fs'),path=require('node:path')",
+  "const out=/^Write step results to: (.+)$/m.exec(process.argv[1])?.[1]",
+  "if(!out)process.exit(7)",
+  `fs.writeFileSync(path.join(out,'verdict.json'),JSON.stringify({verdict:'${verdict.toLowerCase()}'}))`,
+].join(";");
+
 async function repository(): Promise<string> {
   const repo = await mkdtemp(join(tmpdir(), "closedloop-cli-"));
   await sh("git", ["init", "-q"], repo, 5_000);
@@ -38,7 +45,7 @@ async function config(repo: string, verdict: "PASS" | "FAIL"): Promise<string> {
       command: process.execPath,
       args: [
         "-e",
-        `require("node:fs").writeSync(1, ${JSON.stringify(`VERDICT: ${verdict}\n`)})`,
+        verdictScript(verdict),
         "{{prompt}}",
       ],
     },
@@ -84,7 +91,7 @@ describe("CLI isolation", () => {
           "{{prompt}}",
         ] },
         reviewer: { command: process.execPath, args: [
-          "-e", "require('node:fs').writeSync(1, 'VERDICT: PASS\\n')", "{{prompt}}",
+          "-e", verdictScript("PASS"), "{{prompt}}",
         ] },
       },
       jobs: [{ name: "one", task: "first job" }, { name: "two", task: "second job" }],
@@ -113,7 +120,7 @@ describe("CLI isolation", () => {
           "{{prompt}}", marker,
         ] },
         reviewer: { command: process.execPath, args: [
-          "-e", "require('node:fs').writeSync(1, 'VERDICT: PASS\\n')", "{{prompt}}",
+          "-e", verdictScript("PASS"), "{{prompt}}",
         ] },
       },
       jobs: [{ name: "one", task: "first" }, { name: "two", task: "second" }],
@@ -142,7 +149,7 @@ describe("CLI isolation", () => {
             "{{prompt}}",
           ] },
           reviewer: { command: process.execPath, args: [
-            "-e", "require('node:fs').writeSync(1, 'VERDICT: PASS\\n')", "{{prompt}}",
+            "-e", verdictScript("PASS"), "{{prompt}}",
           ] },
         },
         jobs: [
@@ -183,7 +190,7 @@ describe("CLI isolation", () => {
           "{{prompt}}", intruder,
         ] },
         reviewer: { command: process.execPath, args: [
-          "-e", "require('node:fs').writeSync(1, 'VERDICT: PASS\\n')", "{{prompt}}",
+          "-e", verdictScript("PASS"), "{{prompt}}",
         ] },
       },
       jobs: [
@@ -210,7 +217,7 @@ describe("CLI isolation", () => {
           "{{prompt}}",
         ] },
         reviewer: { command: process.execPath, args: [
-          "-e", "require('node:fs').writeSync(1, 'VERDICT: PASS\\n')", "{{prompt}}",
+          "-e", verdictScript("PASS"), "{{prompt}}",
         ] },
       },
       jobs: [
@@ -300,7 +307,7 @@ describe("CLI isolation", () => {
         marker, "{{prompt}}",
       ] },
       reviewer: { command: process.execPath, args: [
-        "-e", "require('node:fs').writeSync(1, 'VERDICT: PASS\\n')", "{{prompt}}",
+        "-e", verdictScript("PASS"), "{{prompt}}",
       ] },
     }));
     capture();
@@ -322,6 +329,14 @@ describe("CLI isolation", () => {
     const complete = (await readFile(eventPath, "utf8")).trim().split("\n").map((x) => JSON.parse(x));
     expect(complete[0].type).toBe("run_started");
     expect(complete.at(-1).type).toBe("run_finished");
+    const stack: string[] = [];
+    for (const event of complete.filter((value) => value.type === "block_started" || value.type === "block_finished")) {
+      const key = `${event.kind}:${event.name}:${event.stepIndex}`;
+      if (event.type === "block_started") stack.push(key);
+      else expect(stack.pop()).toBe(key);
+    }
+    expect(stack).toEqual([]);
+    expect(complete.some((event) => event.type === "block_started" && event.kind === "loop")).toBe(true);
   });
 
   it("removes a failed worktree and branch", async () => {
@@ -334,6 +349,21 @@ describe("CLI isolation", () => {
     expect(worktrees.stdout.match(/^worktree /gm)).toHaveLength(1);
     expect(branches.stdout.trim()).toBe("");
     expect(output.stdout()).toBe("");
+  });
+
+  it("treats unsupported step artifacts as failure rather than abort", async () => {
+    const repo = await repository();
+    const path = await config(repo, "PASS");
+    const value = JSON.parse(await readFile(path, "utf8"));
+    value.maxAttempts = 1;
+    value.worker.args = ["-e", [
+      "const fs=require('node:fs'),p=require('node:path'),q=process.argv[1]",
+      "const o=/^Write step results to: (.+)$/m.exec(q)?.[1]",
+      "fs.writeFileSync('changed.txt','done');fs.symlinkSync('/etc/passwd',p.join(o,'escape'))",
+    ].join(";"), "{{prompt}}"];
+    await writeFile(path, JSON.stringify(value));
+    capture();
+    expect(await main([path])).toBe(2);
   });
 
   it("leaves every original checkout byte unchanged after isolated failure", async () => {
