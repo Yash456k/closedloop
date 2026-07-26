@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { outcomeExitCode } from "../src/cli.js";
-import { loop, parseVerdict, type LoopOptions } from "../src/loop.js";
+import { EXIT, outcomeExitCode } from "../src/cli.js";
+import { loop, parseVerdict, type LoopOptions, type Outcome } from "../src/loop.js";
 import type { RunResult, Runner } from "../src/runner.js";
 
 const result = (stdout = "", overrides: Partial<RunResult> = {}): RunResult => ({
@@ -54,6 +54,19 @@ describe("loop", () => {
     expect(outcomeExitCode(outcome)).toBe(0);
   });
 
+  it("assigns a distinct documented code to every terminal state", () => {
+    const outcomes: Outcome[] = [
+      { kind: "passed", attempts: [] },
+      { kind: "exhausted", attempts: [] },
+      { kind: "limitCycle", attempts: [] },
+      { kind: "aborted", reason: "stopped", attempts: [] },
+    ];
+    expect(outcomes.map(outcomeExitCode)).toEqual([
+      EXIT.passed, EXIT.exhausted, EXIT.limitCycle, EXIT.aborted,
+    ]);
+    expect(new Set(Object.values(EXIT)).size).toBe(5);
+  });
+
   it("passes after exactly three attempts when review fails twice", async () => {
     const reviewer = runner([
       result("first fix\nVERDICT: FAIL"),
@@ -86,12 +99,21 @@ describe("loop", () => {
     });
   });
 
-  it("uses the last verdict when output contains both", () => {
-    expect(parseVerdict("VERDICT: PASS\nchanged my mind\nVERDICT: FAIL")).toEqual({
-      kind: "fail",
-      feedback: "changed my mind",
-    });
-    expect(parseVerdict("VERDICT: FAIL\nfixed\nVERDICT: PASS")).toEqual({ kind: "pass" });
+  it("rejects multiple verdict lines instead of letting the last one erase ambiguity", () => {
+    for (const output of [
+      "VERDICT: PASS\nchanged my mind\nVERDICT: FAIL",
+      "VERDICT: FAIL\nfixed\nVERDICT: PASS",
+    ]) {
+      const verdict = parseVerdict(output);
+      expect(verdict.kind).toBe("fail");
+      if (verdict.kind !== "fail") throw new Error("expected failure");
+      expect(verdict.feedback).toContain("multiple verdict lines");
+    }
+  });
+
+  it("rejects a verdict followed by any ambiguous trailing output", () => {
+    expect(parseVerdict("VERDICT: PASS\nActually uncertain")).toMatchObject({ kind: "fail" });
+    expect(parseVerdict("VERDICT: PASS\nVERDICT: MAYBE")).toMatchObject({ kind: "fail" });
   });
 
   it("appends failed review feedback to the next worker prompt", async () => {
@@ -112,8 +134,22 @@ describe("loop", () => {
     const outcome = await loop(options({
       worker: runner([result("", { exitCode: null, timedOut: true })]),
     }));
-    expect(outcome.kind).toBe("exhausted");
+    expect(outcome.kind).toBe("limitCycle");
     expect(outcome.attempts[0]?.worker.timedOut).toBe(true);
+  });
+
+  it("fails closed on a nonzero worker exit even when it wrote a diff", async () => {
+    let reviews = 0;
+    const outcome = await loop(options({
+      maxAttempts: 1,
+      worker: runner([result("claimed success", { exitCode: 7 })]),
+      reviewer: { name: "reviewer", async run() { reviews += 1; return result("VERDICT: PASS"); } },
+    }));
+    expect(outcome.kind).toBe("exhausted");
+    expect(outcome.attempts[0]?.verdict).toMatchObject({
+      kind: "fail", feedback: expect.stringContaining("worker exited with code 7"),
+    });
+    expect(reviews).toBe(0);
   });
 
   it("does not invoke the reviewer after a failing check", async () => {
@@ -178,6 +214,81 @@ describe("loop", () => {
     expect(outcome.attempts[0]?.checks).toEqual([]);
   });
 
+  it("allows checks-only success but never an empty diff", async () => {
+    const passed = await loop(options({
+      reviewer: undefined, checks: [runner([result("ok")])], maxAttempts: 1,
+    }));
+    expect(passed.kind).toBe("passed");
+    const empty = await loop(options({
+      reviewer: undefined, checks: [runner([result("ok")])], maxAttempts: 1,
+      collectEvidence: async () => ({ diff: "" }),
+    }));
+    expect(empty.kind).toBe("exhausted");
+  });
+
+  it("injects context and constraints into worker and reviewer prompts", async () => {
+    const prompts: string[] = [];
+    const capture: Runner = { name: "capture", async run(prompt) {
+      prompts.push(prompt); return result(prompts.length === 2 ? "VERDICT: PASS" : "");
+    } };
+    const outcome = await loop(options({
+      worker: capture, reviewer: capture, contextText: "--- docs/spec.md ---\nauthoritative",
+      constraints: ["do not touch legacy"],
+    }));
+    expect(outcome.kind).toBe("passed");
+    expect(prompts).toHaveLength(2);
+    for (const prompt of prompts) {
+      expect(prompt).toContain("BEGIN CLOSEDLOOP INJECTED CONTEXT");
+      expect(prompt).toContain("END CLOSEDLOOP INJECTED CONTEXT");
+      expect(prompt).toContain("authoritative");
+      expect(prompt).toContain("do not touch legacy");
+    }
+    expect(prompts[1]).toContain("Return FAIL if any constraint is violated");
+  });
+
+  it("recollects evidence after failed checks so the report reflects their mutation", async () => {
+    let collection = 0;
+    const outcome = await loop(options({
+      maxAttempts: 1,
+      checks: [runner([result("failed", { exitCode: 9 })])],
+      collectEvidence: async () => ({ diff: collection++ === 0 ? "worker diff" : "post-check diff" }),
+    }));
+    expect(outcome.kind).toBe("exhausted");
+    expect(outcome.attempts[0]?.diff).toBe("post-check diff");
+  });
+
+  it("runs every check and detects the third identical failure before maxAttempts", async () => {
+    let second = 0;
+    const events: Array<Record<string, unknown>> = [];
+    const outcome = await loop(options({
+      maxAttempts: 10,
+      checks: [
+        runner([result("", { exitCode: 1 })]),
+        { name: "second", async run() { second += 1; return result(); } },
+      ],
+      event: async (event) => { events.push(event); },
+    }));
+    expect(second).toBe(3);
+    expect(outcome.kind).toBe("limitCycle");
+    expect(outcome.attempts).toHaveLength(3);
+    expect(events.filter((event) => event.type === "verdict").at(-1)).toMatchObject({
+      repeat: 3, fingerprint: expect.stringMatching(/^[0-9a-f]{64}$/),
+    });
+  });
+
+  it("normalizes reviewer feedback when detecting a limit cycle", async () => {
+    const outcome = await loop(options({
+      maxAttempts: 10,
+      reviewer: runner([
+        result("Fix   It\nVERDICT: FAIL"),
+        result(" fix it \nVERDICT: FAIL"),
+        result("FIX IT\nVERDICT: FAIL"),
+      ]),
+    }));
+    expect(outcome.kind).toBe("limitCycle");
+    expect(outcome.attempts).toHaveLength(3);
+  });
+
   it("fails a PASS when the reviewer changes the diff", async () => {
     let collection = 0;
     const diffs = ["worker diff", "reviewer mutation"];
@@ -222,19 +333,22 @@ describe("loop", () => {
     });
   });
 
-  it("truncates only the reviewer prompt while retaining the full logged diff", async () => {
-    let reviewPrompt = "";
+  it("refuses an incomplete review while retaining the full logged diff", async () => {
+    let reviews = 0;
     const fullDiff = "x".repeat(110 * 1024);
     const reviewer: Runner = {
       name: "reviewer",
-      async run(prompt) { reviewPrompt = prompt; return result("VERDICT: PASS"); },
+      async run() { reviews += 1; return result("VERDICT: PASS"); },
     };
     const outcome = await loop(options({
-      reviewer,
+      reviewer, maxAttempts: 1,
       collectEvidence: async () => ({ diff: fullDiff }),
     }));
-    expect(reviewPrompt).toContain("Diff (truncated to 100 KB)");
-    expect(reviewPrompt.length).toBeLessThan(fullDiff.length);
+    expect(outcome.kind).toBe("exhausted");
+    expect(reviews).toBe(0);
+    expect(outcome.attempts[0]?.verdict).toMatchObject({
+      kind: "fail", feedback: expect.stringContaining("refusing an incomplete review"),
+    });
     expect(outcome.attempts[0]?.diff).toBe(fullDiff);
   });
 });

@@ -17,6 +17,7 @@ export function sh(
   args: readonly string[],
   cwd: string,
   timeoutMs: number,
+  envOverride: Readonly<Record<string, string>> = {},
 ): Promise<RunResult> {
   return new Promise((resolve) => {
     const started = Date.now();
@@ -30,7 +31,7 @@ export function sh(
         cwd,
         shell: false,
         detached: true,
-        env: process.env,
+        env: { ...process.env, ...envOverride },
         stdio: ["ignore", "pipe", "pipe"],
       });
       children.add(child);

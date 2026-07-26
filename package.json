@@ -1,6 +1,6 @@
 {
   "name": "closedloop",
-  "version": "0.0.2",
+  "version": "0.1.0",
   "description": "A fail-closed worker and reviewer loop for code changes.",
   "type": "module",
   "bin": {

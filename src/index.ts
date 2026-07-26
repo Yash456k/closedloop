@@ -1,5 +1,6 @@
 /** Public configuration API. */
-export { loadConfig, type Config } from "./config.js";
+export { loadConfig, type Config, type JobConfig } from "./config.js";
+export { readEvents, listRunIds, pidAlive, runState, type StoredEvent } from "./events.js";
 /** Public orchestration API and result types. */
 export {
   loop,

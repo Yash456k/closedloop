@@ -2,7 +2,7 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { collectEvidence } from "../src/evidence.js";
+import { collectEvidence, snapshotTree } from "../src/evidence.js";
 import { sh } from "../src/sh.js";
 
 async function repository(): Promise<{ repo: string; baseline: string }> {
@@ -31,5 +31,16 @@ describe("repository evidence", () => {
     const committed = await collectEvidence(repo, baseline);
     expect(committed.diff).toContain("+staged");
     expect(committed.state).not.toBe(stagedState);
+  });
+
+  it("snapshots tracked and untracked content without mutating the real index", async () => {
+    const { repo } = await repository();
+    await writeFile(join(repo, "untracked.txt"), "baseline\n");
+    const before = await sh("git", ["status", "--porcelain=v1", "-z", "--untracked-files=all"], repo, 5_000);
+    const baseline = await snapshotTree(repo);
+    const after = await sh("git", ["status", "--porcelain=v1", "-z", "--untracked-files=all"], repo, 5_000);
+    expect(after.stdout).toBe(before.stdout);
+    expect((await sh("git", ["diff", "--cached", "--quiet"], repo, 5_000)).exitCode).toBe(0);
+    expect((await collectEvidence(repo, baseline)).diff).toBe("");
   });
 });
