@@ -8,13 +8,20 @@ The completion invariant is strict:
 
 An agent may print any claim it wants. Conditions cannot read agent stdout, stderr, or `RunResult`, so those claims cannot authorize completion.
 
+## Prerequisites
+
+- Node.js 20 or newer.
+- Linux or macOS.
+- The Git working tree must be clean before a run. Commit or stash first. The CLI refusal is: `git working tree is dirty; commit or stash changes first`.
+- Codex, or another agent CLI, must be installed and authenticated separately. `closedloop` never handles agent credentials.
+
+On WSL, run `which npm` and confirm it resolves under `/usr/`, not `/mnt/c/`. Installing with Windows npm creates a non-executable shim that fails with `Permission denied`; reinstall Node and npm inside Linux.
+
 ## Install
 
 ```bash
 npm install closedloop
 ```
-
-Node.js 20+ is required. Linux and macOS are supported.
 
 ## JSON CLI
 
@@ -52,9 +59,12 @@ Run it:
 closedloop closedloop.json
 closedloop --json closedloop.json
 closedloop --keep closedloop.json
+closedloop --quiet closedloop.json
 ```
 
 `defaults` are merged into every job before validation; job keys override defaults. A v0.1.0 flat config is still accepted and becomes one job named `default`.
+
+`verbose` controls how much detail is stored in the run log; it does not control terminal output.
 
 Every resolved job must have at least one objective decider: a reviewer writing `verdict.json`, or one or more deterministic checks. Jobs run sequentially and stop at the first non-passing outcome. Accepted repository content accumulates, while every job receives a fresh measured baseline. `isolate` remains a job-level setting.
 
@@ -222,6 +232,30 @@ closedloop watch [runId] --json
 
 `watch --json` forwards the stored NDJSON exactly. Non-verbose jobs omit full prompt, output, feedback, and diff bodies.
 
+### Watching a run
+
+Runs print live progress to stderr by default while keeping stdout unchanged:
+
+```text
+run ms1example started · follow with: closedloop watch ms1example
+[1] worker_started
+[1] worker_exited exit=0 31.2s
+[1] check_result npm test exit=0 12.0s
+[1] reviewer_exited exit=0 18.1s
+[1] verdict fail
+[2] worker_started
+run finished: passed (2 attempts, 94.8s)
+```
+
+Follow the stored event stream or inspect current state from another terminal:
+
+```bash
+closedloop watch <runId>
+closedloop status <runId>
+```
+
+Use `--quiet` on the run command to suppress live progress and the watch hint. `runs`, `status`, and `watch` are unaffected.
+
 Observable states are `running`, `finished`, and `crashed`. Terminal outcomes and exit codes remain:
 
 | Outcome | Exit |
@@ -238,7 +272,11 @@ Isolated jobs run in temporary Git worktrees. Failed worktrees are removed unles
 
 Run directories are `0700`; events and reports are `0600`. Context files are repository-relative, loaded before execution, and rejected above 60 KiB rather than silently truncated. Runtime dependency: Zod only.
 
-## Non-goals for v0.2.0
+## Troubleshooting
+
+Upstream agent CLIs may print their own warnings, such as Codex model-cache messages. Those messages are not produced by `closedloop` and are usually non-fatal; use the recorded exit code and run outcome to determine whether the command failed.
+
+## Non-goals for v0.2
 
 Not included: parallel blocks, branching, backtrack routing, persistent agent transcripts, multiple reviewers, crash resume, cost tracking, or a workflow-file loader.
 

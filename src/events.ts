@@ -8,18 +8,20 @@ export interface StoredEvent {
 }
 
 /** Opens an append-only, per-line durable NDJSON event writer. */
-export async function eventWriter(path: string, runId: string) {
+export async function eventWriter(path: string, runId: string, onWrite?: (event: StoredEvent) => void) {
   const file = openSync(path, "ax", 0o600);
   let closed = false;
   const append = (event: Omit<StoredEvent, "ts" | "runId">) => {
     if (closed) throw new Error("event stream is closed");
-    const line = Buffer.from(`${JSON.stringify({ ts: new Date().toISOString(), ...event, runId })}\n`);
+    const stored = { ts: new Date().toISOString(), ...event, runId } as StoredEvent;
+    const line = Buffer.from(`${JSON.stringify(stored)}\n`);
     for (let offset = 0; offset < line.length;) {
       const written = writeSync(file, line, offset, line.length - offset);
       if (written < 1) throw new Error("could not append event");
       offset += written;
     }
     fsyncSync(file);
+    onWrite?.(stored);
   };
   const close = () => {
     if (!closed) {
