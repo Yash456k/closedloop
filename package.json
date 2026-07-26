@@ -1,6 +1,6 @@
 {
   "name": "closedloop",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Composable, fail-closed agent workflow blocks for TypeScript.",
   "type": "module",
   "bin": {

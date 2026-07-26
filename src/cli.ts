@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "./config.js";
-import { eventWriter, listRunIds, parseEventLines, readEventLines, readEvents, runState } from "./events.js";
+import { eventWriter, listRunIds, parseEventLines, readEventLines, readEvents, runState, type StoredEvent } from "./events.js";
 import { collectEvidence, snapshotTree } from "./evidence.js";
 import { agent, type BlockEvent } from "./blocks.js";
 import { executeJob, type Outcome } from "./loop.js";
@@ -19,8 +19,10 @@ interface JsonReport {
   timings: { totalMs: number; attemptsMs: number[] };
 }
 const help = (stream: NodeJS.WritableStream = process.stdout) => stream.write(
-  "Usage: closedloop [--json] [--keep] [config-path]\n"
-  + "       closedloop runs|status [runId]|watch [runId] [--json]\n",
+  "Usage: closedloop [--json] [--keep] [--quiet] [config-path]\n"
+  + "       closedloop runs|status [runId]|watch [runId] [--json]\n\n"
+  + "--quiet  Suppress live progress and the watch hint.\n"
+  + "Config option verbose stores fuller run-log details; it does not control terminal output.\n",
 );
 const git = (repo: string, args: string[]) => sh("git", args, repo, 30_000);
 async function gitDir(repo: string): Promise<string> {
@@ -73,6 +75,26 @@ function report(outcome: Outcome, branch: string | null, started: number): JsonR
 export function outcomeExitCode(outcome: Outcome): number {
   return outcome.kind === "passed" ? EXIT.passed : outcome.kind === "exhausted" ? EXIT.exhausted
     : outcome.kind === "limitCycle" ? EXIT.limitCycle : EXIT.aborted;
+}
+function progressLine(event: StoredEvent, state: { started: number; attempts: number }): string {
+  const prefix = event.attempt ? `[${event.attempt}] ` : "";
+  const label = (value: unknown) => String(value ?? "").replace(/\s+/g, " ").trim();
+  const seconds = (value: unknown) => `${(Number(value) / 1000).toFixed(1)}s`;
+  const exited = () => `${prefix}${event.type} exit=${String(event.exitCode)} ${seconds(event.durationMs)}`;
+  switch (event.type) {
+    case "run_started": return `run ${event.runId} started · follow with: closedloop watch ${event.runId}`;
+    case "run_finished": return `run finished: ${label(event.outcome)} (${state.attempts} ${state.attempts === 1 ? "attempt" : "attempts"}, ${seconds(Date.now() - state.started)})`;
+    case "job_started": return `job ${label(event.job)} started`;
+    case "job_finished": return `job ${label(event.job)} finished: ${label(event.outcome)}`;
+    case "attempt_started": state.attempts += 1; return `${prefix}attempt_started`;
+    case "attempt_finished": return `${prefix}attempt_finished ${label(event.outcome)}`;
+    case "worker_exited": case "reviewer_exited": return exited();
+    case "check_result": return `${prefix}check_result ${label(event.command)} exit=${String(event.exitCode)} ${seconds(event.durationMs)}`;
+    case "verdict": return `${prefix}verdict ${label((event.verdict as { kind?: unknown } | undefined)?.kind)}`;
+    case "block_started": return `${prefix}block_started ${label(event.kind)} ${label(event.name)} step=${String(event.stepIndex)}`;
+    case "block_finished": return `${prefix}block_finished ${label(event.kind)} ${label(event.name)} ok=${String(event.ok)}`;
+    default: return `${prefix}${event.type}`;
+  }
 }
 async function inspect(args: string[], json: boolean): Promise<number> {
   let root: string;
@@ -139,8 +161,8 @@ async function inspectStored(root: string, args: string[], json: boolean): Promi
 
 /** Executes the CLI and returns its documented process exit code. */
 export async function main(args = process.argv.slice(2)): Promise<number> {
-  const json = args.includes("--json"), keep = args.includes("--keep");
-  const positional = args.filter((x) => !["--json", "--keep"].includes(x));
+  const json = args.includes("--json"), keep = args.includes("--keep"), quiet = args.includes("--quiet");
+  const positional = args.filter((x) => !["--json", "--keep", "--quiet"].includes(x));
   if (positional.includes("--help") || positional.includes("-h")) { help(json ? process.stderr : process.stdout); return 0; }
   if (["runs", "status", "watch"].includes(positional[0] ?? "")) return inspect(positional, json);
   const started = Date.now();
@@ -235,7 +257,9 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
     const runDir = join(runs, runId);
     logPath = join(storage, "logs", `run-${runId}.json`);
     await secureDirectory(storage); await secureDirectory(runs); await secureDirectory(runDir);
-    writer = await eventWriter(join(runDir, "events.ndjson"), runId);
+    const progress = { started, attempts: 0 };
+    writer = await eventWriter(join(runDir, "events.ndjson"), runId,
+      quiet ? undefined : (event) => process.stderr.write(`${progressLine(event, progress)}\n`));
     await writer.write({ type: "run_started", pid: process.pid });
     runStarted = true;
     workspaceMarkers.set(sourceRepo, (await workspaceMarker(sourceRepo)).marker);
